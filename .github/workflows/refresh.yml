@@ -1,0 +1,31 @@
+name: prune-dead-ips
+
+on:
+  schedule:
+    - cron: "20 16 * * *"   # 每天 00:20 (Asia/Shanghai)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 校验并剔除失效入口
+        run: python3 validate.py --host aa.17972933.xyz
+      - name: 提交变化
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add best.txt
+          if git diff --cached --quiet; then
+            echo "无变化"
+          else
+            git commit -m "daily: prune dead ips"
+            git push
+          fi
