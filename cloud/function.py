@@ -35,6 +35,14 @@ RANGES = [
 ]
 
 
+DEADLINE = None          # 本次调用的硬截止时间（epoch 秒）；None 表示不限
+
+
+def _left():
+    """距离截止还有多少秒；没有截止时间时返回一个很大的数"""
+    return 1e9 if DEADLINE is None else DEADLINE - time.time()
+
+
 def gen_candidates(n_per=6):
     rnd = random.Random(int(time.time()) // 3600)   # 每小时换一批
     out = []
@@ -61,6 +69,8 @@ def _tls(ip, host, timeout=5):
 
 def probe(ip, timeout=4):
     """返回 (ip, 握手耗时, colo) 或 None"""
+    if _left() <= 1:
+        return None
     t0 = time.time()
     try:
         ss = _tls(ip, HOST, timeout)
@@ -115,8 +125,15 @@ def speed(ip, mb=1.5, timeout=6):
 
 def build_list(alive, top_n):
     top = alive[: max(top_n * 2, 12)]
+
+    def _one(r):
+        # 时间不够就不再测速，直接按握手顺序补位（避免被平台强杀）
+        if _left() <= 5:
+            return 0.0
+        return speed(r[0])
+
     with ThreadPoolExecutor(8) as ex:
-        speeds = list(ex.map(lambda r: speed(r[0]), top))
+        speeds = list(ex.map(_one, top))
     rows = [(r[0], r[2], m) for r, m in zip(top, speeds)]
     rows.sort(key=lambda x: -x[2])
     keep = [r for r in rows if r[2] >= 1.0][:top_n]
@@ -151,16 +168,31 @@ def push(text, summary):
 
 
 def main(event=None, context=None):
+    global DEADLINE
     if not HOST:
         return {"ok": False, "error": "缺少环境变量 WORKER_HOST"}
     if not DRY_RUN and not os.environ.get("GITHUB_TOKEN"):
         return {"ok": False, "error": "缺少环境变量 GITHUB_TOKEN"}
 
     t0 = time.time()
-    cands = gen_candidates()
+    # 预算：优先用平台给的剩余执行时间，留 25% 给测速收尾和推送
+    budget = float(os.environ.get("TIMEOUT", "120"))
+    try:
+        if context is not None and hasattr(context, "get_remaining_time_in_millis"):
+            budget = context.get_remaining_time_in_millis() / 1000.0
+    except Exception:
+        pass
+    reserve = min(30.0, max(5.0, budget * 0.25))
+    DEADLINE = t0 + max(4.0, budget - reserve)
+    n_per = 6 if budget >= 60 else 4
+    print("[cf-best-ip] budget=%.0fs reserve=%.0fs n_per=%d" % (budget, reserve, n_per))
+
+    cands = gen_candidates(n_per)
     with ThreadPoolExecutor(32) as ex:
         alive = [r for r in ex.map(probe, cands) if r]
     alive.sort(key=lambda r: r[1])
+    print("[cf-best-ip] scanned=%d alive=%d after %.1fs"
+          % (len(cands), len(alive), time.time() - t0))
     if not alive:
         return {"ok": False, "error": "没有任何候选可达（检查 WORKER_HOST / 网络）"}
 
@@ -169,8 +201,9 @@ def main(event=None, context=None):
     summary = time.strftime("%Y-%m-%d %H:%M") + " best=%.1fM" % max(
         [float(l.split("-")[-1].rstrip("M")) for l in lines])
 
-    result = {"ok": True, "candidates": len(cands), "alive": len(alive),
-              "kept": len(lines), "elapsed": round(time.time() - t0, 1), "lines": lines}
+    result = {"ok": True, "budget": round(budget, 1), "candidates": len(cands),
+              "alive": len(alive), "kept": len(lines),
+              "elapsed": round(time.time() - t0, 1), "lines": lines}
 
     if DRY_RUN:
         result["pushed"] = False
